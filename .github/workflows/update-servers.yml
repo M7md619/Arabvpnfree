@@ -20,7 +20,6 @@ jobs:
           python3 - << 'EOF'
           import urllib.request
 
-          # 1. جلب قائمة VPN Gate الرسمية (مع وضع السعودية أولاً إن وجدت)
           try:
               req = urllib.request.Request(
                   "http://www.vpngate.net/api/iphone/",
@@ -48,13 +47,12 @@ jobs:
           except Exception as e:
               print("VPN Gate error:", e)
 
-          # 2. جلب سيرفرات السعودية V2Ray من عدة مصادر مفتوحة على GitHub
           sources = [
               "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Saudi_Arabia.txt",
               "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/vless.txt",
               "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt"
           ]
-          sa_keywords = ("SA", "SAUDI", "RIYADH", "JEDDAH", "🇸🇦")
+          sa_keywords = ("SA", "SAUDI", "RIYADH", "JEDDAH")
           unique_configs = []
           seen = set()
 
@@ -67,4 +65,23 @@ jobs:
                           line = line.strip()
                           if not line or line.startswith("#"):
                               continue
-                          # قبول
+                          if "Saudi_Arabia.txt" in url or any(k in line.upper() for k in sa_keywords):
+                              if line not in seen:
+                                  seen.add(line)
+                                  unique_configs.append(line)
+              except Exception as e:
+                  print(f"Error fetching {url}:", e)
+
+          with open("saudi_v2ray.txt", "w", encoding="utf-8") as f:
+              for l in unique_configs:
+                  f.write(l + "\n")
+          print(f"Total unique Saudi V2Ray found: {len(unique_configs)}")
+          EOF
+
+      - name: Commit and Push files
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add servers.csv saudi_v2ray.txt
+          git diff --staged --quiet || git commit -m "Update servers.csv and saudi_v2ray.txt"
+          git push origin main
