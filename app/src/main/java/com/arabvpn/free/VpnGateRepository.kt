@@ -24,7 +24,7 @@ object VpnGateRepository {
 
         try {
             if (conn.responseCode != HttpURLConnection.HTTP_OK) {
-                throw Exception("خطأ في الاتصال بالخادم: ${conn.responseCode}")
+                throw Exception("HTTP Error: ${conn.responseCode}")
             }
 
             BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
@@ -45,4 +45,23 @@ object VpnGateRepository {
                         if (ovpnBase64.isNotEmpty()) {
                             result.add(
                                 VpnServer(
-                               
+                                    hostName = host,
+                                    ip = ip,
+                                    countryLong = countryLong,
+                                    countryShort = countryShort,
+                                    speedMbps = speedBps / 1_000_000.0,
+                                    pingMs = if (ping.isEmpty() || ping == "-") "--" else "$ping ms",
+                                    ovpnConfigBase64 = ovpnBase64
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+
+        return@withContext result.sortedByDescending { it.speedMbps }
+    }
+}
