@@ -64,4 +64,33 @@ object VpnGateRepository {
 
         return@withContext result.sortedByDescending { it.speedMbps }
     }
+        private const val SAUDI_V2RAY_URL = "https://raw.githubusercontent.com/M7md619/Arabvpnfree/main/saudi_v2ray.txt"
+
+    suspend fun fetchSaudiV2RayConfigs(): List<String> = withContext(Dispatchers.IO) {
+        val configs = mutableListOf<String>()
+        val url = URL(SAUDI_V2RAY_URL)
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15000
+            readTimeout = 20000
+            setRequestProperty("User-Agent", "Mozilla/5.0")
+        }
+        try {
+            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
+                    reader.lineSequence().forEach { line ->
+                        val trimmed = line.trim()
+                        if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                            configs.add(trimmed)
+                        }
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
+        return@withContext configs
+    }
+
 }
+
