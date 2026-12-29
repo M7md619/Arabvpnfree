@@ -9,7 +9,7 @@ import java.net.URL
 
 object VpnGateRepository {
 
-    private const val API_URL = "http://www.vpngate.net/api/iphone/"
+    private const val API_URL = "https://raw.githubusercontent.com/M7md619/Arabvpnfree/main/servers.csv"
     val PRIORITY_COUNTRIES = listOf("SA", "AE", "UA", "PL")
 
     suspend fun fetchServers(): List<VpnServer> = withContext(Dispatchers.IO) {
@@ -45,23 +45,4 @@ object VpnGateRepository {
                         if (ovpnBase64.isNotEmpty()) {
                             result.add(
                                 VpnServer(
-                                    hostName = host,
-                                    ip = ip,
-                                    countryLong = countryLong,
-                                    countryShort = countryShort,
-                                    speedMbps = speedBps / 1_000_000.0,
-                                    pingMs = if (ping.isEmpty() || ping == "-") "--" else "$ping ms",
-                                    ovpnConfigBase64 = ovpnBase64
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-        } finally {
-            conn.disconnect()
-        }
-
-        return@withContext result.sortedByDescending { it.speedMbps }
-    }
-}
+                               
