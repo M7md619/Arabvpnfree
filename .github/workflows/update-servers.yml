@@ -15,7 +15,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download, GeoIP-verify, and test VPN Gate and Saudi V2Ray servers
+      - name: Download, GeoIP/ASN-verify, and test VPN Gate and Saudi V2Ray servers
         run: |
           python3 - << 'EOF'
           import base64
@@ -58,7 +58,7 @@ jobs:
           except Exception as e:
               print(f"VPN Gate error: {e}")
 
-          # 2. Multi-source V2Ray Saudi Scraper + Real GeoIP Verification + Parallel TCP Check
+          # 2. Multi-source V2Ray Saudi Scraper + Real GeoIP/ASN Verification + Parallel TCP Check
           SOURCES = [
               ("country", "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Saudi_Arabia.txt"),
               ("country", "https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/country/SA.txt"),
@@ -73,6 +73,9 @@ jobs:
 
           VALID_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://", "ssr://", "hy2://", "hysteria2://")
           UDP_SCHEMES = ("hy2://", "hysteria2://")
+          BLOCKED_IPS = {"185.253.118.245"}
+          BLOCKED_ASNS = {"AS59711"}
+          PREFERRED_ASNS = {"AS25019", "AS201771", "AS31898"}
           SA_FLAG = "\U0001f1f8\U0001f1e6"
           SA_ARABIC_WORDS = (
               "\u0627\u0644\u0633\u0639\u0648\u062f\u064a\u0629",
@@ -184,6 +187,17 @@ jobs:
               return (scheme, "", 0, base_no_remark)
 
 
+          def extract_asn_token(as_text):
+              m = re.match(r"^\s*(AS\d+)\b", str(as_text or "").upper())
+              return m.group(1) if m else ""
+
+
+          def is_blocked_node(ip, as_text):
+              if ip and ip in BLOCKED_IPS:
+                  return True
+              return extract_asn_token(as_text) in BLOCKED_ASNS
+
+
           def resolve_ip(host, cache):
               if host in cache:
                   return cache[host]
@@ -204,7 +218,7 @@ jobs:
                   try:
                       payload = json.dumps(chunk).encode("utf-8")
                       req = urllib.request.Request(
-                          "http://ip-api.com/batch?fields=status,query,countryCode,city",
+                          "http://ip-api.com/batch?fields=status,query,countryCode,city,as,isp",
                           data=payload,
                           headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"},
                           method="POST",
@@ -216,6 +230,8 @@ jobs:
                                   result[item["query"]] = {
                                       "countryCode": str(item.get("countryCode", "")).upper(),
                                       "city": str(item.get("city", "")),
+                                      "as": str(item.get("as", "")),
+                                      "isp": str(item.get("isp", "")),
                                   }
                   except Exception as e:
                       print(f"GeoIP batch error (chunk {i}): {e}")
@@ -232,12 +248,14 @@ jobs:
 
           candidates = []
           seen = set()
+          sources_ok = 0
 
           for kind, url in SOURCES:
               try:
                   req = urllib.request.Request(url, headers=HEADERS)
                   with urllib.request.urlopen(req, timeout=25) as resp:
                       raw = resp.read().decode("utf-8", errors="ignore")
+                      sources_ok += 1
                       lines = parse_subscription_lines(raw)
                       added_here = 0
                       for raw_line in lines:
@@ -271,7 +289,7 @@ jobs:
               ip = resolve_ip(host, host_to_ip)
               parsed_entries.append((link, host, port, ip))
 
-          # Verify real country via GeoIP
+          # Verify real country and ASN via GeoIP
           geo_map = batch_geoip_lookup([ip for _, _, _, ip in parsed_entries if ip])
           sa_geo_entries = []
           geo_unavailable = len(geo_map) == 0
@@ -279,21 +297,30 @@ jobs:
           for link, host, port, ip in parsed_entries:
               if ip and ip in geo_map:
                   info = geo_map[ip]
-                  if info["countryCode"] == "SA":
-                      sa_geo_entries.append((link, host, port, ip, info["city"]))
+                  as_text = info.get("as", "")
+                  if info["countryCode"] != "SA":
+                      print(f"GeoIP reject: {host}:{port} ({ip}) -> {info['countryCode']} {info['city']} | {as_text}")
+                  elif is_blocked_node(ip, as_text):
+                      print(f"Spoofed SA reject: {host}:{port} ({ip}) -> {as_text} ({info['city']})")
                   else:
-                      print(f"GeoIP reject: {host}:{port} ({ip}) -> {info['countryCode']} {info['city']}")
+                      sa_geo_entries.append((link, host, port, ip, info["city"], as_text))
               elif geo_unavailable:
-                  sa_geo_entries.append((link, host, port, ip or host, "unknown"))
+                  if is_blocked_node(ip or "", ""):
+                      print(f"Spoofed SA reject: {host}:{port} ({ip})")
+                  else:
+                      sa_geo_entries.append((link, host, port, ip or host, "unknown", ""))
+
+          # Sort verified Saudi networks first
+          sa_geo_entries.sort(key=lambda e: 0 if extract_asn_token(e[5]) in PREFERRED_ASNS else 1)
 
           # Check TCP reachability in parallel (keep UDP-only protocols like Hysteria2 if GeoIP SA)
-          working = []
+          working_entries = []
           tcp_entries = []
           for entry in sa_geo_entries:
-              link, host, port, ip, city = entry
+              link, host, port, ip, city, as_text = entry
               if link.startswith(UDP_SCHEMES):
-                  working.append(link)
-                  print(f"GEOIP SA (UDP): {ip}:{port} ({city})")
+                  working_entries.append(entry)
+                  print(f"GEOIP SA (UDP): {ip}:{port} ({city}) | {as_text}")
               else:
                   tcp_entries.append(entry)
 
@@ -304,31 +331,177 @@ jobs:
               }
               for fut in concurrent.futures.as_completed(future_map):
                   entry = future_map[fut]
-                  link, host, port, ip, city = entry
+                  link, host, port, ip, city, as_text = entry
                   if fut.result():
-                      working.append(link)
-                      print(f"ALIVE SA: {ip}:{port} ({city})")
+                      working_entries.append(entry)
+                      print(f"ALIVE SA: {ip}:{port} ({city}) | {as_text}")
                   else:
-                      print(f"DEAD SA:  {ip}:{port} ({city})")
+                      print(f"DEAD SA:  {ip}:{port} ({city}) | {as_text}")
 
+          working_entries.sort(key=lambda e: 0 if extract_asn_token(e[5]) in PREFERRED_ASNS else 1)
+          working = [e[0] for e in working_entries]
           sa_geo_links = [e[0] for e in sa_geo_entries]
           final_list = working if working else sa_geo_links
 
-          if final_list or not os.path.exists("saudi_v2ray.txt"):
+          if final_list or sources_ok > 0 or not os.path.exists("saudi_v2ray.txt"):
               with open("saudi_v2ray.txt", "w", encoding="utf-8") as f:
                   for l in final_list:
                       f.write(l + "\n")
 
           print(
-              f"Summary -> Candidates: {len(candidates)}, GeoIP SA: {len(sa_geo_entries)}, "
-              f"Working: {len(working)}, Saved: {len(final_list)}"
+              f"Summary -> Sources OK: {sources_ok}, Candidates: {len(candidates)}, "
+              f"GeoIP SA: {len(sa_geo_entries)}, Working: {len(working)}, Saved: {len(final_list)}"
           )
+          EOF
+
+      - name: Fetch Saudi OVPN from ProxyFreeOnly API
+        run: |
+          python3 - << 'EOF'
+          import base64
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+          from urllib.parse import urljoin
+
+          API_URL = "https://proxyfreeonly.com/api/free-vpn-list?limit=500&page=1&country=SA"
+          OUT_DIR = "saudi_ovpn"
+          HEADERS = {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "Accept": "application/json, text/plain, */*",
+          }
+
+
+          def looks_like_ovpn(text):
+              if not isinstance(text, str) or len(text) < 40:
+                  return False
+              low = text.lower()
+              has_remote = "remote " in low
+              has_core = ("client" in low) or ("dev tun" in low) or ("proto " in low)
+              has_tls = ("<ca>" in low) or ("cipher " in low) or ("begin certificate" in low)
+              return has_remote and has_core and has_tls
+
+
+          def try_decode_b64(val):
+              if not isinstance(val, str):
+                  return None
+              raw_val = val.strip()
+              if "base64," in raw_val.lower():
+                  raw_val = raw_val.split(",", 1)[1]
+              s = "".join(raw_val.split()).replace("-", "+").replace("_", "/")
+              if len(s) < 60 or not re.fullmatch(r"[A-Za-z0-9+/=]+", s):
+                  return None
+              s += "=" * (-len(s) % 4)
+              try:
+                  decoded = base64.b64decode(s).decode("utf-8", errors="ignore")
+                  if looks_like_ovpn(decoded):
+                      return decoded
+              except Exception:
+                  pass
+              return None
+
+
+          def walk_json(obj, found_ovpn, found_urls, keys_seen):
+              if isinstance(obj, dict):
+                  for k, v in obj.items():
+                      keys_seen.add(str(k))
+                      walk_json(v, found_ovpn, found_urls, keys_seen)
+              elif isinstance(obj, list):
+                  for item in obj:
+                      walk_json(item, found_ovpn, found_urls, keys_seen)
+              elif isinstance(obj, str):
+                  text = obj.strip()
+                  if looks_like_ovpn(text):
+                      found_ovpn.append(text)
+                  else:
+                      decoded = try_decode_b64(text)
+                      if decoded:
+                          found_ovpn.append(decoded)
+                  low = text.lower()
+                  if ".ovpn" in low or "do_openvpn.aspx" in low or "openvpn" in low:
+                      if text.startswith(("http://", "https://")):
+                          found_urls.append(text)
+                      elif text.startswith("/") and " " not in text and len(text) < 500:
+                          found_urls.append(urljoin(API_URL, text))
+
+
+          def main():
+              try:
+                  req = urllib.request.Request(API_URL, headers=HEADERS)
+                  with urllib.request.urlopen(req, timeout=25) as resp:
+                      raw = resp.read().decode("utf-8", errors="ignore")
+              except urllib.error.HTTPError as e:
+                  print(f"ProxyFreeOnly HTTP error: {e.code}")
+                  return
+              except Exception as e:
+                  print(f"ProxyFreeOnly fetch error: {e}")
+                  return
+
+              try:
+                  data = json.loads(raw)
+              except Exception as e:
+                  print(f"ProxyFreeOnly JSON parse error: {e}")
+                  print("Preview:", raw[:500].replace("\n", " "))
+                  return
+
+              found_ovpn, found_urls, keys_seen = [], [], set()
+              walk_json(data, found_ovpn, found_urls, keys_seen)
+
+              print("Keys found:", sorted(keys_seen)[:40])
+              print(f"Embedded OVPN configs: {len(found_ovpn)}")
+              print(f"OVPN download links: {len(found_urls)}")
+
+              saved = 0
+              seen_content = set()
+
+              def save_ovpn(content):
+                  nonlocal saved
+                  if content not in seen_content:
+                      seen_content.add(content)
+                      os.makedirs(OUT_DIR, exist_ok=True)
+                      saved += 1
+                      path = os.path.join(OUT_DIR, f"saudi_{saved}.ovpn")
+                      with open(path, "w", encoding="utf-8") as f:
+                          f.write(content)
+                      print(f"Saved: {path}")
+
+              for content in found_ovpn:
+                  save_ovpn(content)
+
+              for url in sorted(set(found_urls)):
+                  print("Link:", url)
+                  low_url = url.lower()
+                  if low_url.endswith(".ovpn") or ".ovpn?" in low_url:
+                      try:
+                          r = urllib.request.Request(url, headers=HEADERS)
+                          with urllib.request.urlopen(r, timeout=20) as resp:
+                              txt = resp.read().decode("utf-8", errors="ignore")
+                          if looks_like_ovpn(txt):
+                              save_ovpn(txt)
+                          else:
+                              print(f"Downloaded URL was not valid .ovpn: {url}")
+                      except Exception as e:
+                          print(f"Download failed ({url}): {e}")
+
+              if saved == 0:
+                  print("No .ovpn saved. Preview:", raw[:800].replace("\n", " "))
+
+              print(f"Total saved .ovpn files: {saved}")
+
+
+          if __name__ == "__main__":
+              main()
           EOF
 
       - name: Commit and Push files
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add servers.csv saudi_v2ray.txt
-          git diff --staged --quiet || git commit -m "Update servers.csv and saudi_v2ray.txt"
+          for target in servers.csv saudi_v2ray.txt saudi_ovpn; do
+            if [ -e "$target" ]; then
+              git add "$target"
+            fi
+          done
+          git diff --staged --quiet || git commit -m "Update servers.csv, saudi_v2ray.txt, and saudi_ovpn"
           git push origin main
