@@ -15,18 +15,60 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download VPN Gate list
+      - name: Download and filter VPN servers (prioritizing SA)
         run: |
-          curl -s -L "http://www.vpngate.net/api/iphone/" -o servers.csv
-          if [ ! -s servers.csv ]; then
-            echo "Failed to download server list"
-            exit 1
-          fi
+          python3 - << 'EOF'
+          import urllib.request
+          import os
+
+          lines = []
+          # 1. جلب قائمة VPN Gate الرسمية
+          try:
+              req = urllib.request.Request(
+                  "http://www.vpngate.net/api/iphone/",
+                  headers={"User-Agent": "Mozilla/5.0"}
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  raw = resp.read().decode("utf-8", errors="ignore")
+                  for line in raw.splitlines():
+                      if line.strip():
+                          lines.append(line)
+          except Exception as e:
+              print("VPN Gate error:", e)
+
+          # 2. حفظ النتيجة في servers.csv مع التأكد من وجود السعودية أولاً إن توفرت
+          header = []
+          sa_servers = []
+          other_servers = []
+
+          for line in lines:
+              if line.startswith("*") or line.startswith("#"):
+                  header.append(line)
+                  continue
+              cols = line.split(",")
+              if len(cols) >= 15:
+                  country = cols[6].strip().upper()
+                  if country == "SA":
+                      sa_servers.append(line)
+                  else:
+                      other_servers.append(line)
+
+          with open("servers.csv", "w", encoding="utf-8") as f:
+              for h in header:
+                  f.write(h + "\n")
+              for s in sa_servers:
+                  f.write(s + "\n")
+              for o in other_servers:
+                  f.write(o + "\n")
+
+          print(f"Total SA servers found: {len(sa_servers)}")
+          print(f"Total other servers found: {len(other_servers)}")
+          EOF
 
       - name: Commit and Push servers.csv
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add servers.csv
-          git diff --staged --quiet || git commit -m "Update servers.csv"
+          git diff --staged --quiet || git commit -m "Update servers.csv prioritizing SA"
           git push origin main
