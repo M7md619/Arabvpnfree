@@ -15,11 +15,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download VPN Gate and Saudi V2Ray servers
+      - name: Download and test VPN Gate and Saudi V2Ray servers
         run: |
           python3 - << 'EOF'
           import urllib.request
+          import socket
+          import base64
+          import json
+          import re
+          from urllib.parse import urlparse
 
+          # 1. VPN Gate
           try:
               req = urllib.request.Request(
                   "http://www.vpngate.net/api/iphone/",
@@ -47,13 +53,40 @@ jobs:
           except Exception as e:
               print("VPN Gate error:", e)
 
+          # 2. Multi-source V2Ray Saudi Scraper + TCP Check
           sources = [
               "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Saudi_Arabia.txt",
-              "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt"
+              "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
+              "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub2.txt",
+              "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub3.txt",
+              "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/mix",
+              "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt"
           ]
-          sa_words = ("SAUDI", "RIYADH", "JEDDAH", "KSA")
-          unique_configs = []
+          sa_words = ("SAUDI", "RIYADH", "JEDDAH", "KSA", "🇸🇦")
+          candidates = []
           seen = set()
+
+          def extract_host_port(link):
+              try:
+                  if link.startswith("vmess://"):
+                      b64 = link[8:].strip()
+                      b64 += "=" * (-len(b64) % 4)
+                      data = json.loads(base64.b64decode(b64).decode("utf-8", errors="ignore"))
+                      return data.get("add"), int(data.get("port", 443))
+                  elif link.startswith(("vless://", "trojan://", "ss://")):
+                      parsed = urlparse(link)
+                      if parsed.hostname and parsed.port:
+                          return parsed.hostname, int(parsed.port)
+              except Exception:
+                  pass
+              return None, None
+
+          def is_tcp_alive(host, port, timeout=2.5):
+              try:
+                  with socket.create_connection((host, port), timeout=timeout):
+                      return True
+              except Exception:
+                  return False
 
           for url in sources:
               try:
@@ -64,23 +97,31 @@ jobs:
                           line = line.strip()
                           if not line or line.startswith("#"):
                               continue
+                          if line in seen:
+                              continue
                           if "Saudi_Arabia.txt" in url:
-                              if line not in seen:
-                                  seen.add(line)
-                                  unique_configs.append(line)
+                              seen.add(line)
+                              candidates.append(line)
                           elif "#" in line:
                               remark = line.split("#", 1)[1].upper()
                               if any(w in remark for w in sa_words):
-                                  if line not in seen:
-                                      seen.add(line)
-                                      unique_configs.append(line)
+                                  seen.add(line)
+                                  candidates.append(line)
               except Exception as e:
                   print(f"Error fetching {url}:", e)
 
+          working = []
+          for c in candidates:
+              host, port = extract_host_port(c)
+              if host and port and is_tcp_alive(host, port):
+                  working.append(c)
+
+          final_list = working if working else candidates
           with open("saudi_v2ray.txt", "w", encoding="utf-8") as f:
-              for l in unique_configs:
+              for l in final_list:
                   f.write(l + "\n")
-          print(f"Total unique Saudi V2Ray found: {len(unique_configs)}")
+
+          print(f"Candidates: {len(candidates)}, Working TCP: {len(working)}, Saved: {len(final_list)}")
           EOF
 
       - name: Commit and Push files
