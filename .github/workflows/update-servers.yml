@@ -2,7 +2,7 @@ name: Update VPN Servers
 
 on:
   schedule:
-    - cron: '0 */2 * * *'
+    - cron: '*/30 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -15,13 +15,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download and filter VPN servers (prioritizing SA)
+      - name: Download VPN Gate and Saudi V2Ray servers
         run: |
           python3 - << 'EOF'
           import urllib.request
-          import os
 
-          lines = []
           # 1. جلب قائمة VPN Gate الرسمية
           try:
               req = urllib.request.Request(
@@ -30,45 +28,45 @@ jobs:
               )
               with urllib.request.urlopen(req, timeout=20) as resp:
                   raw = resp.read().decode("utf-8", errors="ignore")
-                  for line in raw.splitlines():
-                      if line.strip():
-                          lines.append(line)
+                  lines = [l for l in raw.splitlines() if l.strip()]
+                  header = [l for l in lines if l.startswith("*") or l.startswith("#")]
+                  sa_servers = []
+                  other_servers = []
+                  for l in lines:
+                      if l.startswith("*") or l.startswith("#"):
+                          continue
+                      cols = l.split(",")
+                      if len(cols) >= 15:
+                          if cols[6].strip().upper() == "SA":
+                              sa_servers.append(l)
+                          else:
+                              other_servers.append(l)
+                  with open("servers.csv", "w", encoding="utf-8") as f:
+                      for x in header + sa_servers + other_servers:
+                          f.write(x + "\n")
+                  print(f"VPN Gate SA: {len(sa_servers)}, Other: {len(other_servers)}")
           except Exception as e:
               print("VPN Gate error:", e)
 
-          # 2. حفظ النتيجة في servers.csv مع التأكد من وجود السعودية أولاً إن توفرت
-          header = []
-          sa_servers = []
-          other_servers = []
-
-          for line in lines:
-              if line.startswith("*") or line.startswith("#"):
-                  header.append(line)
-                  continue
-              cols = line.split(",")
-              if len(cols) >= 15:
-                  country = cols[6].strip().upper()
-                  if country == "SA":
-                      sa_servers.append(line)
-                  else:
-                      other_servers.append(line)
-
-          with open("servers.csv", "w", encoding="utf-8") as f:
-              for h in header:
-                  f.write(h + "\n")
-              for s in sa_servers:
-                  f.write(s + "\n")
-              for o in other_servers:
-                  f.write(o + "\n")
-
-          print(f"Total SA servers found: {len(sa_servers)}")
-          print(f"Total other servers found: {len(other_servers)}")
+          # 2. جلب سيرفرات السعودية V2Ray من SoliSpirit
+          try:
+              v2_url = "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Saudi_Arabia.txt"
+              req = urllib.request.Request(v2_url, headers={"User-Agent": "Mozilla/5.0"})
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  v2_raw = resp.read().decode("utf-8", errors="ignore")
+                  v2_lines = [l.strip() for l in v2_raw.splitlines() if l.strip() and not l.startswith("#")]
+                  with open("saudi_v2ray.txt", "w", encoding="utf-8") as f:
+                      for l in v2_lines:
+                          f.write(l + "\n")
+                  print(f"Saudi V2Ray found: {len(v2_lines)}")
+          except Exception as e:
+              print("Saudi V2Ray error:", e)
           EOF
 
-      - name: Commit and Push servers.csv
+      - name: Commit and Push files
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add servers.csv
-          git diff --staged --quiet || git commit -m "Update servers.csv prioritizing SA"
+          git add servers.csv saudi_v2ray.txt
+          git diff --staged --quiet || git commit -m "Update servers.csv and saudi_v2ray.txt"
           git push origin main
