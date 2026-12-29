@@ -12,15 +12,18 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: main
 
-      - name: Unzip ArabFreeVPN.zip
+      - name: Unzip and move files to root
         run: |
           if [ -f "ArabFreeVPN.zip" ]; then
             unzip -o ArabFreeVPN.zip
             rm ArabFreeVPN.zip
-          else
-            echo "ArabFreeVPN.zip not found!"
-            exit 1
+          fi
+          if [ -d "ArabFreeVPN" ]; then
+            cp -rf ArabFreeVPN/. .
+            rm -rf ArabFreeVPN
           fi
 
       - name: Commit and Push extracted files
@@ -28,5 +31,6 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add .
-          git diff --staged --quiet || git commit -m "Extract ArabFreeVPN.zip files"
-          git push
+          git diff --staged --quiet || git commit -m "Extract ArabFreeVPN.zip to root"
+          git pull --rebase origin main
+          git push origin main
