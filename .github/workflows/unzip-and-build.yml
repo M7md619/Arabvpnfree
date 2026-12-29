@@ -23,6 +23,7 @@ jobs:
             rm ArabFreeVPN.zip
           fi
           if [ -d "ArabFreeVPN" ]; then
+            rm -rf ArabFreeVPN/.github
             cp -rf ArabFreeVPN/. .
             rm -rf ArabFreeVPN
           fi
@@ -32,6 +33,5 @@ jobs:
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           git add .
-          git diff --staged --quiet || git commit -m "Extract ArabFreeVPN.zip to root"
-          git pull --rebase origin main
-          git push --force-with-lease origin main
+          git diff --staged --quiet || git commit -m "Extract ArabFreeVPN project files"
+          git push origin main
