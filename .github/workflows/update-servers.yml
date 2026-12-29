@@ -2,8 +2,8 @@ name: Update VPN Servers
 
 on:
   schedule:
-    - cron: '0 */2 * * *' # يتحدث تلقائياً كل ساعتين
-  workflow_dispatch:      # ويمكنك تشغيله يدوياً أي وقت
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: write
