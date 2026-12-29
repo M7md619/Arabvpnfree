@@ -15,23 +15,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download and test VPN Gate and Saudi V2Ray servers
+      - name: Download, GeoIP-verify, and test VPN Gate and Saudi V2Ray servers
         run: |
           python3 - << 'EOF'
-          import urllib.request
-          import socket
           import base64
+          import concurrent.futures
           import json
+          import os
           import re
-          from urllib.parse import urlparse
+          import socket
+          import urllib.error
+          import urllib.request
+          from urllib.parse import unquote, urlparse
 
-          # 1. VPN Gate
+          HEADERS = {"User-Agent": "Mozilla/5.0"}
+
+          # 1. Fetch VPN Gate servers.csv (Saudi servers prioritized first)
           try:
-              req = urllib.request.Request(
-                  "http://www.vpngate.net/api/iphone/",
-                  headers={"User-Agent": "Mozilla/5.0"}
-              )
-              with urllib.request.urlopen(req, timeout=20) as resp:
+              req = urllib.request.Request("http://www.vpngate.net/api/iphone/", headers=HEADERS)
+              with urllib.request.urlopen(req, timeout=25) as resp:
                   raw = resp.read().decode("utf-8", errors="ignore")
                   lines = [l for l in raw.splitlines() if l.strip()]
                   header = [l for l in lines if l.startswith("*") or l.startswith("#")]
@@ -46,82 +48,281 @@ jobs:
                               sa_servers.append(l)
                           else:
                               other_servers.append(l)
-                  with open("servers.csv", "w", encoding="utf-8") as f:
-                      for x in header + sa_servers + other_servers:
-                          f.write(x + "\n")
-                  print(f"VPN Gate SA: {len(sa_servers)}, Other: {len(other_servers)}")
+                  if header and (sa_servers or other_servers):
+                      with open("servers.csv", "w", encoding="utf-8") as f:
+                          for x in header + sa_servers + other_servers:
+                              f.write(x + "\n")
+                      print(f"VPN Gate SA: {len(sa_servers)}, Other: {len(other_servers)}")
+                  else:
+                      print("VPN Gate warning: empty or invalid response, keeping existing servers.csv")
           except Exception as e:
-              print("VPN Gate error:", e)
+              print(f"VPN Gate error: {e}")
 
-          # 2. Multi-source V2Ray Saudi Scraper + TCP Check
-          sources = [
-              "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Saudi_Arabia.txt",
-              "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt",
-              "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub2.txt",
-              "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub3.txt",
-              "https://raw.githubusercontent.com/yebekhe/TVC/main/subscriptions/xray/normal/mix",
-              "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt"
+          # 2. Multi-source V2Ray Saudi Scraper + Real GeoIP Verification + Parallel TCP Check
+          SOURCES = [
+              ("country", "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Saudi_Arabia.txt"),
+              ("country", "https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/country/SA.txt"),
+              ("mixed", "https://raw.githubusercontent.com/sakha1370/OpenRay/refs/heads/main/output/all_valid_proxies.txt"),
+              ("mixed", "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub1.txt"),
+              ("mixed", "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub2.txt"),
+              ("mixed", "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Sub3.txt"),
+              ("mixed", "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/sub/sub_merge.txt"),
+              ("mixed", "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/v2ray/all_sub.txt"),
+              ("mixed", "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt"),
           ]
-          sa_words = ("SAUDI", "RIYADH", "JEDDAH", "KSA", "🇸🇦")
-          candidates = []
-          seen = set()
+
+          VALID_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://", "ssr://", "hy2://", "hysteria2://")
+          UDP_SCHEMES = ("hy2://", "hysteria2://")
+          SA_FLAG = "\U0001f1f8\U0001f1e6"
+          SA_ARABIC_WORDS = (
+              "\u0627\u0644\u0633\u0639\u0648\u062f\u064a\u0629",
+              "\u0633\u0639\u0648\u062f\u064a",
+              "\u0627\u0644\u0631\u064a\u0627\u0636",
+              "\u062c\u062f\u0629",
+          )
+          SA_TEXT_RE = re.compile(
+              r"(?:SAUDI|RIYADH|JEDDAH|DAMMAM|KHOBAR|MECCA|MAKKAH|MEDINA|MADINAH|\bKSA\b|\bSA\b)",
+              re.IGNORECASE,
+          )
+
+
+          def decode_b64(text):
+              text = text.strip().replace("-", "+").replace("_", "/")
+              text += "=" * (-len(text) % 4)
+              return base64.b64decode(text).decode("utf-8", errors="ignore")
+
+
+          def normalize_link(line):
+              line = line.strip()
+              if "://" not in line:
+                  return ""
+              scheme, rest = line.split("://", 1)
+              candidate = scheme.lower() + "://" + rest
+              if candidate.startswith(VALID_SCHEMES):
+                  return candidate
+              return ""
+
+
+          def parse_subscription_lines(raw_text):
+              lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
+              direct = [l for l in lines if normalize_link(l)]
+              if direct:
+                  return lines
+              joined = "".join(lines)
+              if len(joined) > 40 and re.fullmatch(r"[A-Za-z0-9+/=_\-]+", joined):
+                  try:
+                      decoded = decode_b64(joined)
+                      return [l.strip() for l in decoded.splitlines() if l.strip()]
+                  except Exception:
+                      pass
+              return lines
+
+
+          def extract_remark(link):
+              if link.startswith("vmess://"):
+                  try:
+                      payload = link[8:].split("#", 1)[0]
+                      data = json.loads(decode_b64(payload))
+                      ps = str(data.get("ps", ""))
+                      if "#" in link:
+                          ps += " " + unquote(link.split("#", 1)[1])
+                      return ps
+                  except Exception:
+                      pass
+              if "#" in link:
+                  return unquote(link.split("#", 1)[1])
+              return ""
+
+
+          def is_saudi_remark(remark):
+              if not remark:
+                  return False
+              if SA_FLAG in remark:
+                  return True
+              if any(word in remark for word in SA_ARABIC_WORDS):
+                  return True
+              cleaned = re.sub(r"[^A-Za-z0-9]+", " ", remark)
+              return bool(SA_TEXT_RE.search(cleaned))
+
 
           def extract_host_port(link):
               try:
                   if link.startswith("vmess://"):
-                      b64 = link[8:].strip()
-                      b64 += "=" * (-len(b64) % 4)
-                      data = json.loads(base64.b64decode(b64).decode("utf-8", errors="ignore"))
-                      return data.get("add"), int(data.get("port", 443))
-                  elif link.startswith(("vless://", "trojan://", "ss://")):
-                      parsed = urlparse(link)
-                      if parsed.hostname and parsed.port:
-                          return parsed.hostname, int(parsed.port)
+                      payload = link[8:].split("#", 1)[0]
+                      data = json.loads(decode_b64(payload))
+                      host = str(data.get("add", "")).strip()
+                      port = int(data.get("port", 443))
+                      if host and 1 <= port <= 65535:
+                          return host, port
+                      return None, None
+
+                  if link.startswith("ss://"):
+                      body = link[5:].split("#", 1)[0]
+                      if "@" not in body:
+                          decoded = decode_b64(body.split("?", 1)[0])
+                          if "@" in decoded:
+                              host_port = decoded.rsplit("@", 1)[1]
+                              parsed = urlparse("ss://" + host_port)
+                              if parsed.hostname and parsed.port:
+                                  return parsed.hostname, int(parsed.port)
+                          return None, None
+
+                  parsed = urlparse(link)
+                  if parsed.hostname and parsed.port:
+                      return parsed.hostname, int(parsed.port)
               except Exception:
                   pass
               return None, None
 
-          def is_tcp_alive(host, port, timeout=2.5):
+
+          def dedup_key(link):
+              host, port = extract_host_port(link)
+              scheme = link.split("://", 1)[0]
+              base_no_remark = link.split("#", 1)[0]
+              if host and port:
+                  return (scheme, host.lower(), port, base_no_remark)
+              return (scheme, "", 0, base_no_remark)
+
+
+          def resolve_ip(host, cache):
+              if host in cache:
+                  return cache[host]
+              try:
+                  ip = socket.gethostbyname(host)
+                  cache[host] = ip
+                  return ip
+              except Exception:
+                  cache[host] = None
+                  return None
+
+
+          def batch_geoip_lookup(ips):
+              result = {}
+              unique_ips = sorted(set(ip for ip in ips if ip))
+              for i in range(0, len(unique_ips), 100):
+                  chunk = unique_ips[i : i + 100]
+                  try:
+                      payload = json.dumps(chunk).encode("utf-8")
+                      req = urllib.request.Request(
+                          "http://ip-api.com/batch?fields=status,query,countryCode,city",
+                          data=payload,
+                          headers={"User-Agent": "Mozilla/5.0", "Content-Type": "application/json"},
+                          method="POST",
+                      )
+                      with urllib.request.urlopen(req, timeout=20) as resp:
+                          items = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                          for item in items:
+                              if item.get("status") == "success" and item.get("query"):
+                                  result[item["query"]] = {
+                                      "countryCode": str(item.get("countryCode", "")).upper(),
+                                      "city": str(item.get("city", "")),
+                                  }
+                  except Exception as e:
+                      print(f"GeoIP batch error (chunk {i}): {e}")
+              return result
+
+
+          def is_tcp_alive(host, port, timeout=3.0):
               try:
                   with socket.create_connection((host, port), timeout=timeout):
                       return True
               except Exception:
                   return False
 
-          for url in sources:
+
+          candidates = []
+          seen = set()
+
+          for kind, url in SOURCES:
               try:
-                  req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                  with urllib.request.urlopen(req, timeout=20) as resp:
+                  req = urllib.request.Request(url, headers=HEADERS)
+                  with urllib.request.urlopen(req, timeout=25) as resp:
                       raw = resp.read().decode("utf-8", errors="ignore")
-                      for line in raw.splitlines():
-                          line = line.strip()
-                          if not line or line.startswith("#"):
+                      lines = parse_subscription_lines(raw)
+                      added_here = 0
+                      for raw_line in lines:
+                          link = normalize_link(raw_line)
+                          if not link:
                               continue
-                          if line in seen:
-                              continue
-                          if "Saudi_Arabia.txt" in url:
-                              seen.add(line)
-                              candidates.append(line)
-                          elif "#" in line:
-                              remark = line.split("#", 1)[1].upper()
-                              if any(w in remark for w in sa_words):
-                                  seen.add(line)
-                                  candidates.append(line)
+                          if kind == "mixed":
+                              if not is_saudi_remark(extract_remark(link)):
+                                  continue
+                          key = dedup_key(link)
+                          if key not in seen:
+                              seen.add(key)
+                              candidates.append(link)
+                              added_here += 1
+                      print(f"Source OK ({kind}): {url} -> +{added_here}")
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      print(f"Source skip (404): {url}")
+                  else:
+                      print(f"Source HTTP error ({e.code}): {url}")
               except Exception as e:
-                  print(f"Error fetching {url}:", e)
+                  print(f"Source error: {url} -> {e}")
 
+          # Resolve hostnames to IPs
+          host_to_ip = {}
+          parsed_entries = []
+          for link in candidates:
+              host, port = extract_host_port(link)
+              if not host or not port:
+                  continue
+              ip = resolve_ip(host, host_to_ip)
+              parsed_entries.append((link, host, port, ip))
+
+          # Verify real country via GeoIP
+          geo_map = batch_geoip_lookup([ip for _, _, _, ip in parsed_entries if ip])
+          sa_geo_entries = []
+          geo_unavailable = len(geo_map) == 0
+
+          for link, host, port, ip in parsed_entries:
+              if ip and ip in geo_map:
+                  info = geo_map[ip]
+                  if info["countryCode"] == "SA":
+                      sa_geo_entries.append((link, host, port, ip, info["city"]))
+                  else:
+                      print(f"GeoIP reject: {host}:{port} ({ip}) -> {info['countryCode']} {info['city']}")
+              elif geo_unavailable:
+                  sa_geo_entries.append((link, host, port, ip or host, "unknown"))
+
+          # Check TCP reachability in parallel (keep UDP-only protocols like Hysteria2 if GeoIP SA)
           working = []
-          for c in candidates:
-              host, port = extract_host_port(c)
-              if host and port and is_tcp_alive(host, port):
-                  working.append(c)
+          tcp_entries = []
+          for entry in sa_geo_entries:
+              link, host, port, ip, city = entry
+              if link.startswith(UDP_SCHEMES):
+                  working.append(link)
+                  print(f"GEOIP SA (UDP): {ip}:{port} ({city})")
+              else:
+                  tcp_entries.append(entry)
 
-          final_list = working if working else candidates
-          with open("saudi_v2ray.txt", "w", encoding="utf-8") as f:
-              for l in final_list:
-                  f.write(l + "\n")
+          with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+              future_map = {
+                  executor.submit(is_tcp_alive, host, port, 3.0): entry
+                  for entry in tcp_entries
+              }
+              for fut in concurrent.futures.as_completed(future_map):
+                  entry = future_map[fut]
+                  link, host, port, ip, city = entry
+                  if fut.result():
+                      working.append(link)
+                      print(f"ALIVE SA: {ip}:{port} ({city})")
+                  else:
+                      print(f"DEAD SA:  {ip}:{port} ({city})")
 
-          print(f"Candidates: {len(candidates)}, Working TCP: {len(working)}, Saved: {len(final_list)}")
+          sa_geo_links = [e[0] for e in sa_geo_entries]
+          final_list = working if working else sa_geo_links
+
+          if final_list or not os.path.exists("saudi_v2ray.txt"):
+              with open("saudi_v2ray.txt", "w", encoding="utf-8") as f:
+                  for l in final_list:
+                      f.write(l + "\n")
+
+          print(
+              f"Summary -> Candidates: {len(candidates)}, GeoIP SA: {len(sa_geo_entries)}, "
+              f"Working: {len(working)}, Saved: {len(final_list)}"
+          )
           EOF
 
       - name: Commit and Push files
