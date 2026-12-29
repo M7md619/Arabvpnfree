@@ -1,0 +1,32 @@
+name: Update VPN Servers
+
+on:
+  schedule:
+    - cron: '0 */2 * * *' # يتحدث تلقائياً كل ساعتين
+  workflow_dispatch:      # ويمكنك تشغيله يدوياً أي وقت
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download VPN Gate list
+        run: |
+          curl -s -L "http://www.vpngate.net/api/iphone/" -o servers.csv
+          if [ ! -s servers.csv ]; then
+            echo "Failed to download server list"
+            exit 1
+          fi
+
+      - name: Commit and Push servers.csv
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add servers.csv
+          git diff --staged --quiet || git commit -m "Update servers.csv"
+          git push origin main
