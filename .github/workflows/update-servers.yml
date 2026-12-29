@@ -71,4 +71,22 @@ jobs:
                           elif "#" in line:
                               remark = line.split("#", 1)[1].upper()
                               if any(w in remark for w in sa_words):
-                                  if line not in seen
+                                  if line not in seen:
+                                      seen.add(line)
+                                      unique_configs.append(line)
+              except Exception as e:
+                  print(f"Error fetching {url}:", e)
+
+          with open("saudi_v2ray.txt", "w", encoding="utf-8") as f:
+              for l in unique_configs:
+                  f.write(l + "\n")
+          print(f"Total unique Saudi V2Ray found: {len(unique_configs)}")
+          EOF
+
+      - name: Commit and Push files
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add servers.csv saudi_v2ray.txt
+          git diff --staged --quiet || git commit -m "Update servers.csv and saudi_v2ray.txt"
+          git push origin main
